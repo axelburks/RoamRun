@@ -254,10 +254,13 @@ struct USBEndpoint: Equatable, Sendable {
     }
 
     static func discover(udid: String) -> USBEndpoint? {
-        USBDevice.discover()
-            .first {
-                WiredRequest.identity($0.id) == WiredRequest.identity(udid)
-            }?.endpoint
+        of(udid, in: USBDevice.discover())
+    }
+
+    static func of(_ udid: String, in seen: [USBDevice]) -> USBEndpoint? {
+        seen.first {
+            WiredRequest.identity($0.id) == WiredRequest.identity(udid)
+        }?.endpoint
     }
 }
 
@@ -443,6 +446,7 @@ enum USBPairingPort {
             context.release()
         }
         let browsed: DNSServiceBrowseReply = { _, flags, interface, error, name, type, domain, context in
+            LocalNetwork.note(error)
             guard error == kDNSServiceErr_NoError, flags & DNSServiceFlags(kDNSServiceFlagsAdd) != 0,
                   let name, let type, let domain, let context else { return }
             let lookup = Unmanaged<Lookup>.fromOpaque(context).takeUnretainedValue()
@@ -482,6 +486,14 @@ enum USBPairingPort {
     }
 }
 
+/// Why a share that runs may let nothing through, with the device on its cable.
+enum ShareTrouble: String, Codable, Sendable {
+    /// Its listener is lost, or this Mac no longer has the address it listens on.
+    case offline
+    /// The device's RemotePairing port isn't found; `denied`: while macOS blocks the local network.
+    case noPort, denied
+}
+
 /// A single USB device, reachable only from one selected Tailscale peer.
 final class WiredShare: @unchecked Sendable {
     private let queue = DispatchQueue(label: "roamrun.usb-share")
@@ -499,6 +511,14 @@ final class WiredShare: @unchecked Sendable {
     private var sessions: [UUID: WiredSession] = [:]
     private var pairingPort: UInt16?
     private var pairingLookedAt: Date?
+    /// Looks in a row without the port. None found yet, or the device gone or moved, counts as `tolerated` of them.
+    private var pairingMisses = WiredShare.tolerated
+    private static let tolerated = USBPresence.missesBeforeDrop
+    private var pairingTrouble: ShareTrouble?
+    private var said: ShareTrouble? // the last word of `onEvent` on the port
+    private var lost = false // the listener, after it was up
+    private var addressHere = true
+    private var trouble: ShareTrouble?
     private var pairingSessions = 0
     private var pairingClosedAt: Date?
     private let discover: @Sendable () -> USBEndpoint?
@@ -506,9 +526,13 @@ final class WiredShare: @unchecked Sendable {
     private let owner: @Sendable (String) -> String?
     private let onEndpoint: @Sendable (USBEndpoint?) -> Void
     private let onEvent: @Sendable (String) -> Void
+    private let hasAddress: @Sendable (String) -> Bool
+    private let onTrouble: @Sendable (ShareTrouble?) -> Void
+    private let pairingEvery: TimeInterval
 
     /// `allowedID`: the allowed Mac's Tailscale StableID, which `owner` (whois) must name for
     /// each connection's address. `onEvent`: refusals and listener changes, for the CLI.
+    /// `onTrouble`: each change of what keeps it from working, for the app.
     init(localIP: String, allowedIP: String, allowedID: String, endpoint: USBEndpoint,
          discover: @escaping @Sendable () -> USBEndpoint?,
          findPairingPort: @escaping @Sendable (USBEndpoint) -> UInt16? = {
@@ -518,7 +542,14 @@ final class WiredShare: @unchecked Sendable {
          },
          owner: @escaping @Sendable (String) -> String?,
          onEndpoint: @escaping @Sendable (USBEndpoint?) -> Void = { _ in },
-         onEvent: @escaping @Sendable (String) -> Void = { _ in })
+         onEvent: @escaping @Sendable (String) -> Void = { _ in },
+         hasAddress: @escaping @Sendable (String) -> Bool = { ip in
+             InterfaceMonitor.allIPv4Addresses().contains {
+                 $0.ip == ip
+             }
+         },
+         onTrouble: @escaping @Sendable (ShareTrouble?) -> Void = { _ in },
+         pairingEvery: TimeInterval = 30)
     {
         self.localIP = localIP
         self.allowedIP = allowedIP
@@ -530,6 +561,9 @@ final class WiredShare: @unchecked Sendable {
         self.owner = owner
         self.onEndpoint = onEndpoint
         self.onEvent = onEvent
+        self.hasAddress = hasAddress
+        self.onTrouble = onTrouble
+        self.pairingEvery = pairingEvery
     }
 
     static func isTailnetIPv4(_ address: String) -> Bool {
@@ -537,7 +571,8 @@ final class WiredShare: @unchecked Sendable {
         return bytes[0] == 100 && (64 ... 127).contains(bytes[1])
     }
 
-    /// Binds the listener, looks for the RemotePairing port, and keeps looking for the device.
+    /// Binds the listener and keeps looking for the device and its RemotePairing port: every 5 s, and first by
+    /// `check()`, the caller's once it has said that it listens.
     /// Throws when the first bind fails; a listener lost later (Tailscale restarting) is bound
     /// again every 5 s until it succeeds or the share is stopped.
     func start() async throws {
@@ -554,7 +589,7 @@ final class WiredShare: @unchecked Sendable {
                 listen { error in
                     once.run {
                         if let error {
-                            continuation.resume(throwing: error)
+                            continuation.resume(throwing: Self.bindError(error))
                         } else {
                             continuation.resume()
                         }
@@ -571,7 +606,6 @@ final class WiredShare: @unchecked Sendable {
                 self.timer = timer
             }
         }
-        await check()
     }
 
     /// On the queue. `bound`: once, with nil when listening, else the first bind's error.
@@ -597,6 +631,8 @@ final class WiredShare: @unchecked Sendable {
             case .ready:
                 if !self.listening {
                     self.listening = true
+                    self.lost = false
+                    self.noteTrouble()
                     bound(nil)
                 }
             case .failed(let error), .waiting(let error):
@@ -607,6 +643,8 @@ final class WiredShare: @unchecked Sendable {
                 }
                 self.listening = false
                 guard !self.stopped else { return }
+                self.lost = true
+                self.noteTrouble()
                 self
                     .report(
                         "listener on \(self.localIP):\(WiredPeer.port) lost (\(error.localizedDescription)); binding again in 5 s"
@@ -640,6 +678,31 @@ final class WiredShare: @unchecked Sendable {
         }
     }
 
+    /// The first bind's error. The port is fixed, so a second share on this Mac finds it taken.
+    static func bindError(_ error: Error) -> Error {
+        guard case .posix(.EADDRINUSE)? = error as? NWError else { return error }
+        return RelayError.bindFailed("TCP port \(WiredPeer.port) is in use on this Mac, most likely by another "
+            +
+            "share (`roamrun share`, or the app's USB Sharing). One Mac shares one device at a time: stop that share first.")
+    }
+
+    /// Before the port is first found every connection is refused, though the share listens.
+    static func portMissing(denied: Bool) -> String {
+        "the device's RemotePairing port wasn't found on USB, so the other Mac may not reach the device now. " + (denied
+            ? "macOS is blocking access to the local network: turn on every RoamRun, and your terminal "
+            + "app, in System Settings › Privacy & Security › Local Network."
+            : "Keep the device unlocked; the share keeps looking.")
+    }
+
+    /// On the queue: tells of a change in what keeps the share from working.
+    private func noteTrouble() {
+        guard !stopped else { return }
+        let now = lost || !addressHere ? .offline : pairingTrouble
+        guard now != trouble else { return }
+        trouble = now
+        onTrouble(now)
+    }
+
     private func report(_ message: String) {
         usbLog.info("\(Self.withoutAddresses(message), privacy: .public)")
         onEvent(message)
@@ -669,8 +732,7 @@ final class WiredShare: @unchecked Sendable {
         sessions.removeAll()
     }
 
-    /// One look for the device and, when due, its RemotePairing port (internal for tests):
-    /// returns once both have been taken in.
+    /// One look for the device and, when due, its RemotePairing port: returns once both have been taken in.
     func check() async {
         let begin = queue.sync { () -> Bool in
             guard !checking, !stopped else { return false }
@@ -679,49 +741,73 @@ final class WiredShare: @unchecked Sendable {
         }
         guard begin else { return }
         let found = await Blocking.run(discover)
+        let here = hasAddress(localIP)
         let (reported, now, lookFor) = queue.sync { () -> (Bool, USBEndpoint?, USBEndpoint?) in
             guard !stopped else {
                 checking = false
                 return (false, nil, nil)
             }
             checkedAt = .now
-            let before = presence.endpoint
+            addressHere = here
             let change = presence.note(found)
             if change.dropSessions {
                 Array(sessions.values).forEach {
                     $0.stop()
                 }
+                pairingMisses = Self.tolerated
             }
-            if presence.endpoint != before {
+            if change.reported {
+                said = nil
                 pairingLookedAt = nil
             }
-            // Each 30 s, or at once while unknown or after the device came back elsewhere: a
-            // restarted device advertises another port.
-            let due = pairingPort == nil || pairingLookedAt.map {
-                Date().timeIntervalSince($0) >= 30
+            // Each 30 s, or at each check until found: a restarted device may advertise another port.
+            let due = pairingMisses > 0 || pairingLookedAt.map {
+                Date().timeIntervalSince($0) >= pairingEvery
             } ?? true
             return (change.reported, presence.accepting, due ? presence.accepting : nil)
         }
+        var news: String?
         if let lookFor {
             let find = findPairingPort
             let port = await Blocking.run {
                 find(lookFor)
             }
-            let changed = queue.sync { () -> UInt16?? in
+            news = queue.sync { () -> String? in
                 pairingLookedAt = .now
-                guard let port, port != pairingPort else { return nil }
-                pairingPort = port
-                return .some(port)
-            }
-            if let changed, let port = changed {
-                report("the device's RemotePairing port on USB is \(port)")
+                if let port {
+                    let back = said != nil || pairingTrouble != nil
+                    pairingMisses = 0
+                    pairingTrouble = nil
+                    said = nil
+                    guard port != pairingPort || back else { return nil }
+                    pairingPort = port
+                    return "the device's RemotePairing port on USB is \(port)"
+                }
+                // A look or two may miss a port known at this address; macOS's denial counts at once.
+                pairingMisses += 1
+                let denied = LocalNetwork.denied
+                pairingTrouble = denied ? .denied : pairingMisses >= Self.tolerated ? .noPort : nil
+                guard pairingTrouble != nil, pairingTrouble != said, !stopped else { return nil }
+                said = pairingTrouble
+                return Self.portMissing(denied: denied)
             }
         }
         queue.sync {
             checking = false
+            noteTrouble()
         }
         if reported {
             onEndpoint(now)
+        }
+        if let news {
+            report(news)
+        }
+    }
+
+    /// What `onEndpoint` and `onTrouble` told last.
+    var state: (connected: Bool, trouble: ShareTrouble?) {
+        queue.sync {
+            (presence.accepting != nil, trouble)
         }
     }
 
