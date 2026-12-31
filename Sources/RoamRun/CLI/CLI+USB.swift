@@ -36,11 +36,32 @@ extension CLI {
         return WiredPeer(host: ip)
     }
 
+    /// The app's window, sidebar and device page show it, and stop it by its PID.
+    private static var shareRecord: ShareRecord? {
+        didSet {
+            guard let shareRecord else {
+                ShareRecord.remove(by: getpid())
+                return
+            }
+            do { try shareRecord.write() } catch {
+                note("roamrun: the app won't show this share (\(error.localizedDescription))")
+            }
+        }
+    }
+
+    /// The devices on USB with their UDIDs, which this Mac shows nowhere handy.
+    nonisolated static func onUSB(_ seen: [USBDevice]) -> String {
+        seen.isEmpty ? "No device is connected by USB now, or it is locked." : "Connected by USB now:" + seen.map {
+            "\n  \($0.id)  \($0.name)"
+        }
+        .joined()
+    }
+
     static func share(_ parsed: Parsed) {
         guard let udid = parsed.words.first, WiredRequest.identity(udid) != nil,
               let allowed = parsed.values["--allow"]
         else {
-            fail("usage: roamrun share <udid> --allow <Tailscale Mac name or IPv4>")
+            fail("usage: roamrun share <udid> --allow <Tailscale Mac name or IPv4>\n" + onUSB(USBDevice.discover()))
         }
         Task {
             do {
@@ -61,12 +82,11 @@ extension CLI {
                 }
                 let (own, peer) = try resolved.get()
                 guard let allowedIP = peer.ipv4 else { stop("\(allowed) has no Tailscale IPv4 address.") }
-                guard let endpoint = await Blocking.run({
-                    USBEndpoint.discover(udid: udid)
-                }) else {
-                    stop(
-                        "USB device \(udid) was not found. Connect and unlock it, then check /usr/libexec/remotectl list."
-                    )
+                let seen = await Blocking.run {
+                    USBDevice.discover()
+                }
+                guard let endpoint = USBEndpoint.of(udid, in: seen) else {
+                    stop("USB device \(udid) was not found. Connect and unlock it.\n" + onUSB(seen))
                 }
                 let client = TailscaleClient.fromSettings()
                 let share = WiredShare(localIP: own, allowedIP: allowedIP, allowedID: peer.id, endpoint: endpoint,
@@ -80,17 +100,26 @@ extension CLI {
                                            print(endpoint.map {
                                                "USB device seen at \($0.address)"
                                            } ?? "USB device not seen; nothing new is accepted until it is back.")
+                                           Task { @MainActor in
+                                               shareRecord?.connected = endpoint != nil
+                                           }
                                        },
                                        onEvent: { message in
                                            print(message)
+                                       },
+                                       onTrouble: { trouble in
+                                           Task { @MainActor in
+                                               shareRecord?.trouble = trouble
+                                           }
                                        })
                 try await share.start()
                 var sources: [AnyObject] = [share]
-                for sig in [SIGINT, SIGTERM, SIGHUP] {
+                for sig in Proc.ignoresHangup ? [SIGINT, SIGTERM] : [SIGINT, SIGTERM, SIGHUP] {
                     signal(sig, SIG_IGN)
                     let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
                     source.setEventHandler {
                         share.stop()
+                        shareRecord = nil
                         print("\nUSB sharing stopped.")
                         exit(0)
                     }
@@ -103,6 +132,14 @@ extension CLI {
                     "Listening on \(own):\(WiredPeer.port); allowing only \(peer.name) (\(allowedIP)). Ctrl-C to stop."
                 )
                 print("On the Xcode Mac: roamrun up <saved-device-name> --via \(own) -v")
+                await share.check() // after those lines: what it finds wrong is said last
+                // For the app, once it is known whether the device's port is there.
+                let state = share.state
+                shareRecord = ShareRecord(pid: getpid(), started: StatusFile.myStart, udid: endpoint.udid,
+                                          device: seen.first {
+                                              WiredRequest.identity($0.id) == WiredRequest.identity(udid)
+                                          }?.name,
+                                          mac: peer.name, connected: state.connected, trouble: state.trouble)
             } catch { stop(error.localizedDescription) }
         }
     }

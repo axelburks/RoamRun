@@ -19,6 +19,9 @@ struct DeviceDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 header
+                if let share = coordinator.share(of: profile) {
+                    SharedCard(share: share)
+                }
                 StatusCard(profile: profile, bridge: bridge, external: external)
                 connectionCard
                 DeviceControlRow(profile: profile)
@@ -262,12 +265,52 @@ struct DeviceDetailView: View {
     }
 }
 
+/// On the Mac with the cable: that this device is shared, with which Mac, and the way to stop it.
+private struct SharedCard: View {
+    @EnvironmentObject private var coordinator: AppCoordinator
+    let share: USBShareNow
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 14) {
+            Image(systemName: "cable.connector")
+                .font(.system(size: 26))
+                .foregroundStyle(share.problem == nil ? Color.green : .yellow)
+                .frame(width: 30)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Shared over USB with \(share.mac)").font(.headline)
+                Text(share.problem.map {
+                    "\($0.short). \($0.advice)"
+                } ?? "Xcode on \(share.mac) can use this device through this Mac.")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let pid = share.terminalPID {
+                    Label("Running from Terminal (roamrun share, pid \(String(pid)))", systemImage: "terminal")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 0)
+            Button("Stop Sharing") {
+                coordinator.usbSharing.stopNow()
+            }
+            .accessibilityIdentifier("stop-sharing-device")
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 12).fill(.quaternary.opacity(0.35)))
+    }
+}
+
 private struct StatusCard: View {
     @EnvironmentObject private var coordinator: AppCoordinator
     let profile: DeviceProfile
     @ObservedObject var bridge: ProxyBridge
     /// Set when `roamrun up` in a terminal owns this device.
     let external: StatusFile.Entry?
+    @State private var takeoverError: String?
+    /// The bridge Manage asks about, as it ran when the button was pressed.
+    @State private var asking: StatusFile.Entry?
 
     var body: some View {
         let status = external.map(\.kind) ?? bridge.status
@@ -299,6 +342,24 @@ private struct StatusCard: View {
                         systemImage: external.cli == true ? "terminal" : "macwindow")
                         .font(.callout)
                         .foregroundStyle(.secondary)
+                    Button(coordinator.changingConnections
+                        .contains(profile.id) ? "Moving bridge…" : "Manage in RoamRun")
+                    {
+                        if question(external) == nil {
+                            manage(external, via: external.wiredPeer)
+                        } else {
+                            asking = external
+                        }
+                    }
+                    .disabled(coordinator.changingConnections.contains(profile.id))
+                    .help("Stops that bridge and starts RoamRun's own. A debugging session through it ends.")
+                    .accessibilityIdentifier("manage-bridge-in-app")
+                }
+                if let takeoverError {
+                    Text(takeoverError)
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if status == .error && external == nil {
                     Button("Try Again") {
@@ -312,6 +373,44 @@ private struct StatusCard: View {
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .modifier(StatusSurface(color: status.color))
+        .onChange(of: bridge.status) { now in
+            if now != .off { // started here after all
+                takeoverError = nil
+            }
+        }
+        .alert("Which connection should RoamRun keep?", isPresented: Binding(
+            get: {
+                asking != nil
+            }, set: {
+                if !$0 {
+                    asking = nil
+                }
+            }
+        ), presenting: asking) { running in
+            // The default button leaves what is saved as it is.
+            Button("Use \(WiredRoute.name(profile.wiredPeer, mac: coordinator.macName))") {
+                manage(running, via: profile.wiredPeer)
+            }
+            .keyboardShortcut(.defaultAction)
+            Button("Keep \(WiredRoute.name(running.wiredPeer, mac: coordinator.macName))") {
+                manage(running, via: running.wiredPeer)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { running in
+            Text(question(running) ?? "")
+        }
+    }
+
+    private func question(_ running: StatusFile.Entry) -> String? {
+        WiredRoute.manageQuestion(running, device: profile.displayName, saved: profile.wiredPeer,
+                                  mac: coordinator.macName)
+    }
+
+    private func manage(_ running: StatusFile.Entry, via peer: WiredPeer?) {
+        takeoverError = nil
+        Task {
+            takeoverError = await coordinator.setConnection(profile.id, via: peer, takingOver: running)
+        }
     }
 
     private func message(for status: BridgeStatus) -> String {

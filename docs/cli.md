@@ -41,12 +41,15 @@ What each command does, more exactly:
   may use it. It listens on TCP port 42177 of this Mac's Tailscale IPv4 address and takes
   connections from that Mac only (by its address and, through `tailscale whois`, by which machine
   has it), for that device only, and only to the device's RemotePairing port and its tunnels; it
-  prints each connection it refuses. Asked by that Mac, it also says which device it shares (its
+  prints the connections it refuses for where they come from, or for a port of 49152 or above. Asked by that Mac, it also says which device it shares (its
   UDID) and its RemotePairing port. If Tailscale restarts, it binds its port again every 5
   seconds. It looks for the device every 5 seconds:
   while a look doesn't find it, nothing new is taken, and the connections it carries end when the
   device is back at another address or wasn't found three times in a row. It exits 1 when the
-  device or the Mac isn't found. [usb.md](usb.md) says what it lets through.
+  device or the Mac isn't found, or this Mac already shares a device, from Terminal or the app. Run without
+  arguments, it lists the devices on USB with their UDIDs, and exits 2. While it runs, the app on
+  that Mac shows it and can stop it.
+  [usb.md](usb.md) says what it lets through.
 - `up <name> --via <Mac>` bridges through that share instead of the device's own VPN.
   `<Mac>` is the Tailscale name or IPv4 address of the Mac running `share`; a name is looked up on
   Tailscale, and `up` exits 1 when no one machine has it. A saved device without a UDID
@@ -96,7 +99,9 @@ one exception: a bridge that is standing aside or has an error can be taken over
 Start button or by `roamrun up` (not by the app's automatic retries). A second `roamrun up` beside
 a first one does not start: it exits 0 when the first has the device ready or standing aside, and
 1 while the first is still starting or has an error. One that would go over USB beside a first one on
-another route exits 1 in each of these, and names both routes.
+another route exits 1 in each of these, and names both routes. **Manage in RoamRun** and **Save
+Connection**, on the device's page in the app, are another matter: they stop a Terminal bridge first,
+whatever its state, and then start the app's.
 
 The CLI uses the app's settings. Where you cannot reach the app's Settings window, such as over
 SSH, change them with `defaults`:

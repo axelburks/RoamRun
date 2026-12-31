@@ -18,6 +18,7 @@ final class AppCoordinator: ObservableObject {
     @Published private(set) var externalBridges: [UUID: StatusFile.Entry] = [:]
     /// Sidebar selection — shared so the menu bar can open a given device.
     @Published var selectedID: UUID?
+    @Published var showUSBSharing = false
     @Published private(set) var changingConnections: Set<UUID> = []
     @Published var tailscaleCLIPath: String {
         didSet {
@@ -45,6 +46,7 @@ final class AppCoordinator: ObservableObject {
 
     let capture = BonjourCapture()
     let logStore = LogStore()
+    let usbSharing = USBSharingController()
 
     private let store = ProfileStore()
     private var tailscaleClient = TailscaleClient()
@@ -68,6 +70,7 @@ final class AppCoordinator: ObservableObject {
         }
     )
     private var bridgeObservers: [UUID: AnyCancellable] = [:]
+    private var usbObserver: AnyCancellable?
     /// Per saved device, kept across its bridges: a rebuilt one (edited endpoint, port found
     /// again) remembers what the old one learned.
     private var memories: [UUID: DeviceMemory] = [:]
@@ -133,7 +136,8 @@ final class AppCoordinator: ObservableObject {
                 self?.controlUnreached(id, why)
             }
         }
-        // Its port answers where it is saved: a port that moves later is searched for as the first time.
+        // Its port answers where it is saved, or the connection it has does: a port that moves later is searched for as
+        // the first time.
         deviceControl.onReached = { [weak self] id in
             Task { @MainActor in
                 self?.controlScanMisses[id] = nil
@@ -216,6 +220,9 @@ final class AppCoordinator: ObservableObject {
                     self.objectWillChange.send()
                 }
             }
+        }
+        usbObserver = usbSharing.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
         }
 
         capture.onLog = { [weak self] m in
@@ -326,6 +333,7 @@ final class AppCoordinator: ObservableObject {
         if now != externalBridges {
             externalBridges = now
         } // detail changes too (Probing…, errors)
+        usbSharing.refreshTerminal()
         listSaved()
         // Nothing else tells the user: over the mesh VPN everything still works,
         // so a blocked local network only shows up as the device looking away.
@@ -420,14 +428,14 @@ final class AppCoordinator: ObservableObject {
     var strays = StrayWork()
     var publishWork = PublishWork()
 
-    /// Stops a bridge run by `roamrun up` (its SIGTERM handler cleans up).
-    func stopExternalBridge(_ id: UUID) {
+    /// Stops a bridge run by `roamrun up` (its SIGTERM handler cleans up). `only`: that one, not another started since.
+    func stopExternalBridge(_ id: UUID, _ only: StatusFile.Entry? = nil) {
         // An explicit stop: the app must not pick the device back up on its
         // next retry once the CLI lets go.
         wasActiveIDs.remove(id)
         bridges[id]?.stop()
         // The status file, not the 2s-polled copy: a bridge started a moment ago counts too.
-        guard let e = StatusFile.read()[id] ?? externalBridges[id], e.pid != getpid() else { return }
+        guard let e = only ?? StatusFile.read()[id] ?? externalBridges[id], e.pid != getpid() else { return }
         if e.cli == true {
             // The cached entry above was validated when it was polled, not now: a PID
             // that has been reused since would get the signal meant for the bridge.
@@ -479,6 +487,30 @@ final class AppCoordinator: ObservableObject {
             return s
         }
         return .off
+    }
+
+    /// The menu bar icon and what VoiceOver says of it. Bridges first: the menu itself always names a share.
+    var menuBarIcon: (symbol: String, label: String) {
+        let status = overallStatus
+        return Self.menuBarIcon(status == .off && usbSharing.starting ? .starting : status, share: usbSharing.now)
+    }
+
+    nonisolated static func menuBarIcon(_ status: BridgeStatus,
+                                        share: USBShareNow?) -> (symbol: String, label: String)
+    {
+        let share = share.map {
+            "USB sharing: " + ($0.problem?.short ?? "shared with \($0.mac)")
+        }
+        let symbol = switch status {
+        case .error: "exclamationmark.triangle"
+        case .ready: "iphone.radiowaves.left.and.right"
+        case .off: share == nil ? "iphone.slash" : "cable.connector"
+        default: "iphone"
+        }
+        let said = [status == .off && share != nil ? nil : status.title, share].compactMap {
+            $0
+        }
+        return (symbol, "RoamRun: " + said.joined(separator: ". "))
     }
 
     // MARK: - Profiles
@@ -961,14 +993,30 @@ final class AppCoordinator: ObservableObject {
         return profile(id)?.wiredPeer
     }
 
+    /// The share of this device that runs on this Mac, if one does.
+    func share(of profile: DeviceProfile) -> USBShareNow? {
+        usbSharing.now.flatMap {
+            $0.shares(profile.udid) ? $0 : nil
+        }
+    }
+
+    /// As saved here, else as the device calls itself.
+    func name(of share: USBShareNow) -> String {
+        profiles.first(where: {
+            share.shares($0.udid)
+        })?.displayName ?? share.device ?? "USB device"
+    }
+
     func macName(for peer: WiredPeer) -> String {
         tailscaleDevices.first(where: {
             $0.ips.contains(peer.host)
         })?.name ?? peer.host
     }
 
-    /// Saves the route, then moves a running bridge to it, a Terminal one once it has stopped.
-    func setConnection(_ id: UUID, via peer: WiredPeer?, draft: SOCKSDraft) async -> String? {
+    /// Manage takes over the route that was shown, keeping the saved proxy. Only the settings sheet edits it.
+    func setConnection(_ id: UUID, via peer: WiredPeer?, draft: SOCKSDraft? = nil,
+                       takingOver shown: StatusFile.Entry? = nil) async -> String?
+    {
         guard Snapshot.path == nil,
               Snapshot.fakeProfiles == nil else { return "Connections are disabled in this preview." }
         guard !changingConnections.contains(id) else {
@@ -982,7 +1030,11 @@ final class AppCoordinator: ObservableObject {
         defer { changingConnections.remove(id) }
         let settings: SOCKSSettings?
         do {
-            settings = try await draft.prepare(for: current)
+            settings = if let draft {
+                try await draft.prepare(for: current)
+            } else {
+                current.socks
+            }
         } catch {
             return error.localizedDescription
         }
@@ -990,45 +1042,59 @@ final class AppCoordinator: ObservableObject {
         defer {
             removeProxyLogin(SOCKSKeychain.unusedLogin(for: current, replacingWith: settings, saved: savedConnection))
         }
+        // Before anything may rebuild the bridge: a new one reads as off.
+        let on = bridges[id].map {
+            $0.state != .off
+        } == true
+        refreshExternalBridges() // what the page shows is up to 2 s old, and one just started has to show its Stop
         guard let index = profiles.firstIndex(where: {
             $0.id == id
         }) else { return "This device is no longer saved." }
         // By its entry, whatever its state: one in error or standing aside has to stop too.
-        let runsElsewhere = {
-            StatusFile.read()[id].map {
-                $0.pid != getpid()
-            } == true
+        let runningElsewhere = {
+            StatusFile.read()[id].flatMap {
+                $0.pid != getpid() ? $0 : nil
+            }
         }
-        let elsewhere = runsElsewhere()
-        // Before persist(): it may rebuild the bridge, and a new one reads as off.
-        var start = bridges[id].map {
-            $0.state != .off
-        } == true
+        let running = runningElsewhere()
+        let previous = profiles[index].wiredPeer
+        if let shown {
+            guard WiredRoute.isAsShown(shown, now: running) else {
+                return "The bridge running elsewhere has moved to another connection meanwhile, so nothing was changed."
+            }
+            // That one ended, and the app's took over by itself on this very route.
+            if let own = StatusFile.read()[id], own.pid == getpid(), own.holdsDevice, own.wiredPeer == peer,
+               peer == previous
+            {
+                return nil
+            }
+        }
+        var start = on || shown != nil
         // Device control follows profiles. Publish the new route only after it is saved.
-        let previous = profiles[index]
         var proposed = profiles
         proposed[index].wiredPeer = peer
-        proposed[index].socks = settings
+        if draft != nil {
+            proposed[index].socks = settings
+        }
         guard persist(proposed: proposed) else { return Self.saveFailedWarning }
         guard let saved = profile(id) else { return "This device is no longer saved." }
         savedConnection = true
         // Editing the control proxy doesn't change a bridge through the same USB share.
-        if let peer, peer == previous.wiredPeer, wiredPeer(for: id) == peer {
+        if shown == nil, let peer, peer == previous, wiredPeer(for: id) == peer {
             return nil
         }
         // Before the wait: whatever starts the bridge meanwhile starts it on the new route.
         bridges[id]?.stop()
         install(newBridge(saved))
         var stillRuns = false
-        if elsewhere {
-            refreshExternalBridges() // one just started: the Stop controls show it during the wait
-            stopExternalBridge(id)
+        if let running {
+            stopExternalBridge(id, running)
             wasActiveIDs.insert(id) // still wanted, unless it is stopped here during the wait
             let deadline = Date().addingTimeInterval(8)
-            while runsElsewhere(), Date() < deadline {
+            while runningElsewhere()?.pid == running.pid, Date() < deadline {
                 try? await Task.sleep(for: .milliseconds(100))
             }
-            stillRuns = runsElsewhere()
+            stillRuns = runningElsewhere() != nil // that one, or another started since
             start = wasActiveIDs.contains(id)
             if stillRuns {
                 wasActiveIDs.remove(id)
@@ -1037,7 +1103,11 @@ final class AppCoordinator: ObservableObject {
         }
         guard let updated = profile(id) else { return "This device is no longer saved." }
         guard !stillRuns else {
-            return "The connection is saved, but the bridge running elsewhere hasn't stopped yet. Start the bridge here once it has."
+            logStore.log(
+                "connection saved; a bridge still runs elsewhere, so none starts here",
+                device: id
+            )
+            return "The connection is saved, but a bridge still runs elsewhere. Start the bridge here once it has stopped."
         }
         if start {
             startBridge(updated)
@@ -1098,7 +1168,9 @@ final class AppCoordinator: ObservableObject {
 
     func stopAllBridges() {
         runningProfiles.forEach(stopBridge)
-        externalBridges.keys.forEach(stopExternalBridge)
+        externalBridges.keys.forEach {
+            stopExternalBridge($0)
+        }
     }
 
     /// iPhone, iPad, Vision Pro or Apple TV — for the icons. devicectl knows every paired
@@ -1820,6 +1892,7 @@ final class AppCoordinator: ObservableObject {
     }
 
     func shutdown() {
+        usbSharing.stop()
         capture.stop()
         stopOTA() // the serve entry would otherwise point at a dead port
         for bridge in bridges.values {
