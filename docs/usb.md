@@ -54,6 +54,11 @@ route, with a line such as `This run: USB on <usb-mac> (Terminal)` below it. The
 stays saved: **Direct to device** goes back to it. Saving moves a running bridge to the new route; one
 run by `roamrun up` is stopped, and the app takes over.
 
+**Manage in RoamRun**, on the device's page while a Terminal bridge runs, stops that bridge and starts
+the app's. When the Terminal bridge runs through the saved route, it does so at once. When it runs
+through another, it asks which connection to keep: **Keep …** saves the Terminal bridge's route and
+starts the app's bridge on it, **Use …** starts it on the saved one, and **Cancel** changes nothing.
+
 **Find RemotePairing Port** scans the device's own address, so it is off while a USB route is saved.
 
 [Device control](device-control.md) (`look`, `tap`, `type` and the others) doesn't go through the
@@ -163,6 +168,10 @@ again by itself after 19 seconds, and a breakpoint hit through the app's share. 
   seconds to attach.
 - The Mac moved back, and the iPad was unplugged, restarted and plugged in again: the bridge was Ready by
   itself, and a breakpoint hit. The iPad kept its RemotePairing port too.
+
+**Manage in RoamRun**, with the iPad's bridge running in Terminal: through the saved route it moved at
+once. With **Direct to device** saved and `--via` running it asked, and each answer did what it says;
+after **Keep**, the app's bridge was Ready.
 
 Not run: Tailscale restarted on the Xcode Mac, and a device that came back on another port. Nor, with a
 device on USB, what the app and `share` say when a second share is started or something keeps the share
