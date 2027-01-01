@@ -610,8 +610,10 @@ extension CLI {
                         "RemotePairing port \(p.remotePairingPort) doesn't answer, as expected on cellular: the session set up on Wi‑Fi goes on without it"
                     )
                 } else if proxy != nil {
+                    let hint = p.providerID == MeshProvider.manual.rawValue ? " \(ProxyBridge.findsMovedPort(p))." : ""
                     check(false, "RemotePairing did not answer through SOCKS5",
-                          fix: "Check the proxy address, credentials and route to the device, and that the device is on Wi-Fi.")
+                          fix: "Check the proxy address, credentials and route to the device, and that the device is on Wi-Fi." +
+                              hint)
                 } else if ping == .pong {
                     // Tailscale answers but the iPhone's service doesn't: the iOS
                     // Tailscale data plane is stuck, or the iPhone left Wi-Fi.
@@ -622,7 +624,10 @@ extension CLI {
                     )
                 } else {
                     check(false, "The device does not answer over \(path == .tailscale ? "Tailscale" : "the VPN")",
-                          fix: "Ask the user to unlock the device, keep the screen on and make sure Tailscale is on. If the Tailscale app shows a \"MagicSock … not running\" warning, toggle its VPN off and on.")
+                          fix: path == .tailscale ?
+                              "Ask the user to unlock the device, keep the screen on and make sure Tailscale is on. If the Tailscale app shows a \"MagicSock … not running\" warning, toggle its VPN off and on."
+                              :
+                              "Ask the user to unlock the device, keep the screen on and make sure its VPN is on. \(ProxyBridge.findsMovedPort(p)).")
                 }
                 if open {
                     let handshake = await ReachabilityProbe.probe(host: p.providerIP, port: p.remotePairingPort,

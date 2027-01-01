@@ -373,17 +373,12 @@ final class ProxyBridge: ObservableObject {
                 )
                 return
             }
-            if let settings = profile.socks, settings.enabled {
-                setState(
-                    .error(
-                        "No reply from \(profile.providerIP):\(pairingPort) via SOCKS5 at \(settings.endpoint). Check the proxy login and the device's VPN and Wi-Fi."
-                    )
-                )
-                return
-            }
-            // Said here too, not only in the log: Start is then what finds a port that moved.
+            // Said here too, not only in the log: what finds a port that moved.
             var waits = ""
-            if memory.onCellular {
+            if !searchesPort {
+                waits = ". A bridge doesn't search for a Manual IP device's port. " +
+                    Self.findsMovedPort(profile)
+            } else if memory.onCellular {
                 waits = "; last seen on cellular, its port isn't searched for until it is back on Wi‑Fi" +
                     " (Start in the app, or `roamrun up` again, scans now)"
             } else if let until = memory.scansPaused(now: env.now()) {
@@ -391,12 +386,13 @@ final class ProxyBridge: ObservableObject {
                     "; its port isn't searched for again until \(until.formatted(date: .omitted, time: .shortened))" +
                     " (Start or Find RemotePairing Port in the app, or `roamrun up` again, scans now)"
             }
-            setState(
-                .error(
-                    "\(profile.providerIP) did not respond on RemotePairing port \(pairingPort) — the device may be locked or asleep (unlock it and keep the screen on), off Wi-Fi, or its mesh VPN may be off" +
-                        waits
-                )
-            )
+            let problem: String
+            if let settings = profile.socks, settings.enabled {
+                problem = "No reply from \(profile.providerIP):\(pairingPort) via SOCKS5 at \(settings.endpoint). Check the proxy login and the device's VPN and Wi-Fi"
+            } else {
+                problem = "\(profile.providerIP) did not respond on RemotePairing port \(pairingPort) — the device may be locked or asleep (unlock it and keep the screen on), off Wi-Fi, or its mesh VPN may be off"
+            }
+            setState(.error(problem + waits))
             return
         }
 
@@ -1242,6 +1238,18 @@ final class ProxyBridge: ObservableObject {
         setState(.error(SOCKSError.authenticationFailed))
     }
 
+    /// Whether a start looks for a port that moved: only where Tailscale can say the device is up.
+    private var searchesPort: Bool {
+        profile.providerID == MeshProvider.tailscale.rawValue
+    }
+
+    /// What to do where `searchesPort` is false. A running `roamrun up` keeps the port it began with.
+    nonisolated static func findsMovedPort(_ device: DeviceProfile) -> String {
+        let name = CLI.commandName(device)
+        return "If the device restarted, use Technical details › Find RemotePairing Port in the app; for a bridge in " +
+            "Terminal, then `roamrun down \(name)` and `roamrun up \(name)`"
+    }
+
     /// The device answers nowhere we know: it may have a new Tailscale address
     /// (re-registered) or RemotePairing port (restarted). Returns the profile
     /// with whatever was learned (over USB only `usbPort` is), and whether the device answers there.
@@ -1296,10 +1304,10 @@ final class ProxyBridge: ObservableObject {
         // offline — and not again soon after a scan found nothing (e.g. it's on cellular).
         let ip = candidate ?? p.providerIP
         let endpoint = "\(ip):\(p.remotePairingPort)"
-        if memory.onCellular {
+        if searchesPort, memory.onCellular {
             log("last seen on cellular — not scanning for its port until it is back on Wi‑Fi")
         }
-        guard p.providerID == MeshProvider.tailscale.rawValue, !memory.onCellular,
+        guard searchesPort, !memory.onCellular,
               !memory.scansPaused(of: endpoint, now: env.now()),
               await pingDevice(ip) == .pong else { return (p, false) }
         // Awaited twice above: a Stop or a restart meanwhile owns the state now.

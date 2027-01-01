@@ -1473,6 +1473,30 @@ func aFruitlessScanIsNotRepeatedSoonOnThisBridge(_ result: ReachabilityProbe.Por
     #expect(fresh.world.scans == 1)
 }
 
+/// A device added by its IP address is never scanned by a start: its error names what does, on cellular too.
+@MainActor @Test(arguments: [true, false], [true, false])
+func aDeviceAddedByAddressIsToldWhatFindsItsPort(onCellular: Bool, viaSOCKS: Bool) async {
+    var p = inertProfile("iPhone")
+    p.providerID = MeshProvider.manual.rawValue
+    if viaSOCKS {
+        guard #available(macOS 14, *) else { return }
+        p.providerIP = "192.0.2.1"
+        p.socks = SOCKSSettings(host: "proxy.invalid", port: 1080)
+    }
+    let rig = Rig(p)
+    defer { rig.done() }
+    rig.world.answering = []
+    rig.world.ping = .pong
+    rig.bridge.memory.onCellular = onCellular
+    await rig.bridge.start(.retry)
+    #expect(rig.world.scans == 0)
+    let detail = rig.entry()?.detail ?? ""
+    #expect(detail.contains("via SOCKS5") == viaSOCKS)
+    #expect(detail
+        .contains("Find RemotePairing Port in the app; for a bridge in Terminal, then `roamrun down iPhone` and")
+        && !detail.contains("scans now"))
+}
+
 /// A scan that finds the port, even the one saved (its first check failed by chance), starts the count of
 /// fruitless scans afresh: the next one waits 10 minutes, not 40.
 @MainActor @Test func aScanThatFindsThePortStartsTheWaitsAfresh() async {
